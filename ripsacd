@@ -83,7 +83,10 @@ clean_metadata() {
 }
 
 # Fetch disc info once
-sacd_info="$(sacd_extract --input "${sacd_server}:2002" --print)"
+if ! sacd_info="$(sacd_extract --input "${sacd_server}:2002" --print)" || [ -z "${sacd_info}" ]; then
+  2>&1 echo "Error: Could not read SACD info from ${sacd_server}:2002."
+  exit 4
+fi
 
 Artist=""
 Title=""
