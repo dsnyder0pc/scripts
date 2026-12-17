@@ -281,9 +281,12 @@ select_usb_output() {
     usb_mount="${usb_tmp_mount}"
   fi
 
-  if [ ! -w "${usb_mount}" ]; then
-    2>&1 echo "Error: USB drive at ${usb_mount} is not writable."
-    exit 7
+  if [ ! -w "${usb_mount}" ] && [ ! -w "${usb_mount}/sacd" ]; then
+    echo "Creating writable sacd directory on ${usb_part}..."
+    if ! sudo mkdir -p "${usb_mount}/sacd" || ! sudo chown "$(id -u):$(id -g)" "${usb_mount}/sacd"; then
+      2>&1 echo "Error: USB drive at ${usb_mount} is not writable."
+      exit 7
+    fi
   fi
 }
 
