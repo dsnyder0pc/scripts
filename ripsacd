@@ -4,8 +4,16 @@
 #  ripsacd
 #
 #  Simple script for ripping SACDs from a compatible Blu-ray player and
-#  uploading them to a NAS via rsync. Tested on Ubuntu 20.04 LTS and Arch Linux,
-#  but it may work on other Debian/Arch-based systems.
+#  optionally uploading them to a NAS via rsync. Tested on Ubuntu,
+#  Raspberry Pi OS (ARM64), and Arch Linux, and should work on other
+#  Debian/Arch-based systems.
+#
+#  Environment variables (optional):
+#    SACD_SERVER        IP address or hostname of the Blu-ray player.
+#                       Can also be passed as $1; prompts if unset.
+#    SACD_RSYNC_TARGET  rsync destination (e.g., "files:/volume1/cd/sacd").
+#                       Can also be passed as $2; skips rsync if unset.
+#    SACD_RIP_FLAGS     Override default sacd_extract flags.
 #
 #  Works with these players: https://tinyurl.com/Sony-SACD-Players
 #
@@ -14,21 +22,18 @@
 #
 ################################################################################
 
-sacd_server="172.16.8.184"   # IP address of your Blu-ray player.
-rsync_target="files:/volume1/cd/sacd"  # where to upload sacd.
-rip_flags="--2ch-tracks --output-dsf --dsf-nopad"
+sacd_server="${1:-${SACD_SERVER:-}}"
+rsync_target="${2:-${SACD_RSYNC_TARGET:-}}"
+rip_flags="${SACD_RIP_FLAGS:---2ch-tracks --output-dsf --dsf-nopad}"
 
-if [ -z "${sacd_server}" ]; then
-  if [ -n "${1}" ]; then
-    sacd_server="${1}"
-  else
-    2>&1 echo "Usage: $0 <Blu-ray player IP address>"
-    exit 1
-  fi
+if [ -z "${sacd_server}" ] && [ -t 0 ]; then
+  read -rp "Blu-ray player IP address: " sacd_server
 fi
 
-if [ -z "${rsync_target}" ] && [ -n "${2}" ]; then
-  rsync_target="${2}"
+if [ -z "${sacd_server}" ]; then
+  2>&1 echo "Usage: $0 [Blu-ray player IP address] [rsync target]"
+  2>&1 echo "Or set SACD_SERVER (and optionally SACD_RSYNC_TARGET) in your environment."
+  exit 1
 fi
 
 export PATH=~/bin:$PATH
