@@ -3,10 +3,10 @@
 #
 #  ripsacd
 #
-#  Simple script for ripping SACDs from a compatible Blu-ray player and
-#  optionally uploading them to a NAS via rsync. Tested on Ubuntu,
-#  Raspberry Pi OS (ARM64), and Arch Linux, and should work on other
-#  Debian/Arch-based systems.
+#  Simple script for ripping SACDs from a compatible Blu-ray player,
+#  optionally writing the DSF files to a USB thumb drive and/or uploading
+#  them to a NAS via rsync. Tested on Ubuntu, Raspberry Pi OS (ARM64), and
+#  Arch Linux, and should work on other Debian/Arch-based systems.
 #
 #  Environment variables (optional):
 #    SACD_SERVER        IP address or hostname of the Blu-ray player.
@@ -119,7 +119,181 @@ if [ -z "${Artist}" ] || [ -z "${Title}" ]; then
   exit 4
 fi
 
-output="${HOME}/sacd/${Artist}/${Title} (SACD)"
+parse_lsblk_val() {
+  local line="$1" key="$2"
+  if [[ "$line" =~ ${key}=\"([^\"]*)\" ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+}
+
+usb_part=""
+usb_mount=""
+usb_tmp_mount=""
+
+cleanup_usb() {
+  if [ -n "${usb_tmp_mount}" ]; then
+    if mountpoint -q "${usb_tmp_mount}"; then
+      sync
+      if sudo umount "${usb_tmp_mount}"; then
+        echo "Safely unmounted ${usb_part}. You may remove the USB drive."
+      else
+        2>&1 echo "Warning: Failed to unmount ${usb_part} from ${usb_tmp_mount}."
+      fi
+    fi
+    if [ -d "${usb_tmp_mount}" ]; then
+      rmdir "${usb_tmp_mount}" 2>/dev/null || true
+    fi
+  fi
+}
+
+select_usb_output() {
+  command -v lsblk >/dev/null 2>&1 || return 0
+  [ -t 0 ] || return 0
+
+  local root_part root_disk root_disk_path
+  root_part="$(findmnt -n -o SOURCE / | cut -d'[' -f1)"
+  root_disk="$(lsblk -no PKNAME "${root_part}" 2>/dev/null | head -n 1 || true)"
+  if [ -z "${root_disk}" ]; then
+    root_disk_path="${root_part}"
+  else
+    root_disk_path="/dev/${root_disk}"
+  fi
+
+  local -a usb_devices=()
+  mapfile -t usb_devices < <(
+    lsblk -dnbo PATH,SIZE,TYPE,TRAN 2>/dev/null |
+      awk -v root="${root_disk_path}" '$2 > 0 && $3 == "disk" && $4 == "usb" && $1 != root {print $1}'
+  )
+
+  [ "${#usb_devices[@]}" -eq 0 ] && return 0
+
+  local usb_dev="" dev_info
+  if [ "${#usb_devices[@]}" -eq 1 ]; then
+    dev_info="$(lsblk -dno SIZE,MODEL "${usb_devices[0]}" | awk '{$1=$1; print}')"
+    echo "Found USB drive: ${usb_devices[0]} (${dev_info})"
+    read -r -p "Write DSF files to this drive? (y/N) " -n 1
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+      usb_dev="${usb_devices[0]}"
+    fi
+  else
+    local -a usb_labels=()
+    local dev
+    for dev in "${usb_devices[@]}"; do
+      dev_info="$(lsblk -dno SIZE,MODEL "${dev}" | awk '{$1=$1; print}')"
+      usb_labels+=("${dev} (${dev_info})")
+    done
+
+    echo "Multiple USB drives found:"
+    local opt
+    select opt in "${usb_labels[@]}" "Local (${HOME}/sacd)"; do
+      if [ "${opt}" = "Local (${HOME}/sacd)" ]; then
+        break
+      elif [ -n "${opt}" ] && [ "${REPLY}" -ge 1 ] && [ "${REPLY}" -le "${#usb_devices[@]}" ]; then
+        usb_dev="${usb_devices[$((REPLY - 1))]}"
+        break
+      else
+        echo "Invalid selection. Please try again."
+      fi
+    done
+  fi
+
+  [ -z "${usb_dev}" ] && return 0
+
+  local -a part_paths=() part_fstypes=() part_mounts=() part_labels=()
+  local disk_fstype="" disk_mount=""
+  local line p_path p_type p_fstype p_mount p_size p_label desc
+  while IFS= read -r line; do
+    p_path="$(parse_lsblk_val "${line}" PATH)"
+    p_type="$(parse_lsblk_val "${line}" TYPE)"
+    p_fstype="$(parse_lsblk_val "${line}" FSTYPE)"
+    p_mount="$(parse_lsblk_val "${line}" MOUNTPOINT)"
+    p_size="$(parse_lsblk_val "${line}" SIZE)"
+    p_label="$(parse_lsblk_val "${line}" LABEL)"
+
+    if [ "${p_type}" = "part" ] && [ "${p_fstype}" != "swap" ]; then
+      desc="${p_path} (${p_size}"
+      [ -n "${p_label}" ] && desc="${desc}, ${p_label}"
+      [ -n "${p_fstype}" ] && desc="${desc}, ${p_fstype}"
+      [ -n "${p_mount}" ] && desc="${desc}, mounted at ${p_mount}"
+      desc="${desc})"
+      part_paths+=("${p_path}")
+      part_fstypes+=("${p_fstype}")
+      part_mounts+=("${p_mount}")
+      part_labels+=("${desc}")
+    elif [ "${p_type}" = "disk" ]; then
+      disk_fstype="${p_fstype}"
+      disk_mount="${p_mount}"
+    fi
+  done < <(lsblk -nPo PATH,TYPE,FSTYPE,MOUNTPOINT,SIZE,LABEL "${usb_dev}")
+
+  local part_idx=-1
+  if [ "${#part_paths[@]}" -eq 0 ]; then
+    usb_part="${usb_dev}"
+    p_fstype="${disk_fstype}"
+    p_mount="${disk_mount}"
+  elif [ "${#part_paths[@]}" -eq 1 ]; then
+    part_idx=0
+  else
+    echo "Multiple partitions found on ${usb_dev}:"
+    local opt
+    select opt in "${part_labels[@]}" "Local (${HOME}/sacd)"; do
+      if [ "${opt}" = "Local (${HOME}/sacd)" ]; then
+        return 0
+      elif [ -n "${opt}" ] && [ "${REPLY}" -ge 1 ] && [ "${REPLY}" -le "${#part_paths[@]}" ]; then
+        part_idx=$((REPLY - 1))
+        break
+      else
+        echo "Invalid selection. Please try again."
+      fi
+    done
+  fi
+
+  if [ "${part_idx}" -ge 0 ]; then
+    usb_part="${part_paths[${part_idx}]}"
+    p_fstype="${part_fstypes[${part_idx}]}"
+    p_mount="${part_mounts[${part_idx}]}"
+  fi
+
+  if [ -n "${p_mount}" ]; then
+    usb_mount="${p_mount}"
+    echo "Using mounted USB drive at ${usb_mount}"
+  else
+    if [ -z "${p_fstype}" ] && command -v blkid >/dev/null 2>&1; then
+      p_fstype="$(sudo blkid -o value -s TYPE "${usb_part}" 2>/dev/null || true)"
+    fi
+
+    usb_tmp_mount="$(mktemp -d)"
+    trap cleanup_usb EXIT
+
+    local -a mount_opts=()
+    case "${p_fstype}" in
+      vfat|exfat|ntfs|ntfs3|msdos)
+        mount_opts=(-o "uid=$(id -u),gid=$(id -g)")
+        ;;
+    esac
+
+    echo "Mounting ${usb_part} at ${usb_tmp_mount}..."
+    if ! sudo mount "${mount_opts[@]}" "${usb_part}" "${usb_tmp_mount}"; then
+      2>&1 echo "Error: Failed to mount ${usb_part}."
+      exit 6
+    fi
+    usb_mount="${usb_tmp_mount}"
+  fi
+
+  if [ ! -w "${usb_mount}" ]; then
+    2>&1 echo "Error: USB drive at ${usb_mount} is not writable."
+    exit 7
+  fi
+}
+
+output_root="${HOME}/sacd"
+select_usb_output
+if [ -n "${usb_mount}" ]; then
+  output_root="${usb_mount}/sacd"
+fi
+
+output="${output_root}/${Artist}/${Title} (SACD)"
 umask 002
 mkdir -pv "${output}"
 
@@ -134,8 +308,12 @@ if [ -n "${tmpdir}" ]; then
   echo "----------------------------------------"
   echo "Rip complete on $(date)"
   mv "${output}"/"${tmpdir}"/*.dsf "${output}" && rmdir "${output}"/"${tmpdir}"
+  if [ -n "${usb_mount}" ] && [ -z "${usb_tmp_mount}" ]; then
+    sync
+    echo "Files written to ${output}. Remember to safely eject ${usb_part}."
+  fi
   if [ -n "${rsync_target}" ]; then
-    rsync -avui --progress --stats --rsync-path=/usr/bin/rsync "${HOME}/sacd" "${rsync_target}"
+    rsync -avui --progress --stats --rsync-path=/usr/bin/rsync "${output_root}" "${rsync_target}"
   fi
 else
   2>&1 echo "Rip failed. See output above."
