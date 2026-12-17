@@ -39,7 +39,7 @@ command -v sacd_extract || (
   if command -v apt-get >/dev/null 2>&1; then
     echo "Installing dependencies on Debian-based system..."
     sudo apt-get update && sudo apt-get upgrade
-    sudo apt-get -y install cmake git rsync
+    sudo apt-get -y install build-essential cmake git rsync
   elif command -v pacman >/dev/null 2>&1; then
     echo "Installing dependencies on Arch Linux system..."
     sudo pacman -Syu --needed --noconfirm base-devel cmake git rsync
@@ -48,9 +48,9 @@ command -v sacd_extract || (
     exit 2
   fi
 
-  git clone https://github.com/setmind/sacd-ripper.git
+  git clone https://github.com/dsnyder0pc/sacd-ripper.git
   cd sacd-ripper/tools/sacd_extract || exit
-  cmake . -DCMAKE_BUILD_TYPE=RELEASE -DCMAKE_C_FLAGS="-fcommon" && make
+  cmake . -DCMAKE_BUILD_TYPE=RELEASE && make
   if [ -x ./sacd_extract ]; then
     ln sacd_extract ~/bin/
   else
