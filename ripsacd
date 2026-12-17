@@ -85,6 +85,10 @@ clean_metadata() {
 # Fetch disc info once
 if ! sacd_info="$(sacd_extract --input "${sacd_server}:2002" --print)" || [ -z "${sacd_info}" ]; then
   2>&1 echo "Error: Could not read SACD info from ${sacd_server}:2002."
+  if [ "${sacd_server}" = "172.16.8.86" ]; then
+    2>&1 echo "Note: 172.16.8.86 is an example IP address from the documentation."
+  fi
+  2>&1 echo "Please check your SACD/Blu-ray player's IP address, that an SACD is inserted, and that AutoScript is running."
   exit 4
 fi
 
