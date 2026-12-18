@@ -43,7 +43,7 @@ command -v sacd_extract || (
 
   if command -v apt-get >/dev/null 2>&1; then
     echo "Installing dependencies on Debian-based system..."
-    sudo apt-get update && sudo apt-get upgrade
+    sudo apt-get update && sudo apt-get upgrade -y
     sudo apt-get -y install build-essential cmake git rsync
   elif command -v pacman >/dev/null 2>&1; then
     echo "Installing dependencies on Arch Linux system..."
