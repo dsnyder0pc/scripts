@@ -4,16 +4,27 @@
 #  ripsacd
 #
 #  Simple script for ripping SACDs from a compatible Blu-ray player,
-#  optionally writing the DSF files to a USB thumb drive and/or uploading
-#  them to a NAS via rsync. Tested on Ubuntu, Raspberry Pi OS (ARM64), and
-#  Arch Linux, and should work on other Debian/Arch-based systems.
+#  optionally ripping the multi-channel layer (when present), writing the
+#  DSF files to a USB thumb drive, and/or uploading them to a NAS via rsync.
+#  Tested on Ubuntu, Raspberry Pi OS (ARM64), and Arch Linux, and should
+#  work on other Debian/Arch-based systems.
+#
+#  Options (optional):
+#    -m, --mch, --multichannel  Rip both 2-channel and multi-channel layers.
+#    --mch-only                 Rip only the multi-channel layer.
+#    --2ch-only                 Rip only the 2-channel layer (skip prompt).
+#    -h, --help                 Show usage information.
 #
 #  Environment variables (optional):
 #    SACD_SERVER        IP address or hostname of the Blu-ray player.
 #                       Can also be passed as $1; prompts if unset.
 #    SACD_RSYNC_TARGET  rsync destination (e.g., "files:/volume1/cd/sacd").
 #                       Can also be passed as $2; skips rsync if unset.
-#    SACD_RIP_FLAGS     Override default sacd_extract flags.
+#    SACD_MULTICHANNEL  Multi-channel mode: "yes"/"both", "only", or "no".
+#                       Prompts interactively when a multi-channel layer is
+#                       detected if unset.
+#    SACD_RIP_FLAGS     Override default sacd_extract format flags
+#                       (default: "--output-dsf --dsf-nopad").
 #
 #  Works with these players: https://tinyurl.com/Sony-SACD-Players
 #
@@ -22,17 +33,88 @@
 #
 ################################################################################
 
-sacd_server="${1:-${SACD_SERVER:-}}"
-rsync_target="${2:-${SACD_RSYNC_TARGET:-}}"
-rip_flags="${SACD_RIP_FLAGS:---2ch-tracks --output-dsf --dsf-nopad}"
+usage() {
+  cat <<EOF
+Usage: $0 [options] [Blu-ray player IP address] [rsync target]
+
+Options:
+  -m, --mch, --multichannel  Rip both 2-channel and multi-channel layers
+  --mch-only                 Rip only the multi-channel layer
+  --2ch-only                 Rip only the 2-channel layer (skip prompt)
+  -h, --help                 Show this help message
+
+Or set SACD_SERVER (and optionally SACD_RSYNC_TARGET, SACD_MULTICHANNEL) in your environment.
+EOF
+}
+
+mch_mode="${SACD_MULTICHANNEL:-}"
+positional=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m|--mch|--multichannel)
+      mch_mode="both"
+      shift
+      ;;
+    --mch-only)
+      mch_mode="only"
+      shift
+      ;;
+    --2ch-only)
+      mch_mode="no"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+case "${mch_mode,,}" in
+  "")
+    mch_mode=""
+    ;;
+  y|yes|true|1|both)
+    mch_mode="both"
+    ;;
+  only|mch|mch-only)
+    mch_mode="only"
+    ;;
+  n|no|false|0|2ch|2ch-only)
+    mch_mode="no"
+    ;;
+  *)
+    echo "Error: Invalid SACD_MULTICHANNEL value '${mch_mode}'. Use yes, only, or no." >&2
+    exit 1
+    ;;
+esac
+
+sacd_server="${positional[0]:-${SACD_SERVER:-}}"
+rsync_target="${positional[1]:-${SACD_RSYNC_TARGET:-}}"
+rip_flags="${SACD_RIP_FLAGS:---output-dsf --dsf-nopad}"
+# Strip area-selection flags if provided in SACD_RIP_FLAGS so per-layer selection works cleanly
+base_rip_flags="$(echo "${rip_flags}" | sed -E 's/(^|[[:space:]])(--2ch-tracks|--mch-tracks|-2|-m)([[:space:]]|$)/ /g')"
 
 if [ -z "${sacd_server}" ] && [ -t 0 ]; then
   read -rp "Blu-ray player IP address: " sacd_server
 fi
 
 if [ -z "${sacd_server}" ]; then
-  2>&1 echo "Usage: $0 [Blu-ray player IP address] [rsync target]"
-  2>&1 echo "Or set SACD_SERVER (and optionally SACD_RSYNC_TARGET) in your environment."
+  usage >&2
   exit 1
 fi
 
@@ -94,6 +176,9 @@ fi
 
 Artist=""
 Title=""
+has_2ch=0
+has_mch=0
+mch_config=""
 while IFS= read -r line; do
   if [[ "$line" =~ ^[[:space:]]+([^:]+):[[:space:]]*(.*)$ ]]; then
     key="${BASH_REMATCH[1]}"
@@ -102,6 +187,13 @@ while IFS= read -r line; do
       Artist="$val"
     elif [[ "$key" == "Title" && -z "$Title" ]]; then
       Title="$val"
+    elif [[ "$key" == "Speaker config" ]]; then
+      if [[ "$val" == "2 Channel" ]]; then
+        has_2ch=1
+      else
+        has_mch=1
+        mch_config="$val"
+      fi
     fi
   fi
 done <<< "$sacd_info"
@@ -297,35 +389,115 @@ select_usb_output() {
   fi
 }
 
+# Determine which SACD layer(s) to rip
+rip_2ch=0
+rip_mch=0
+if [ "${has_2ch}" -eq 1 ] && [ "${has_mch}" -eq 1 ]; then
+  case "${mch_mode}" in
+    both)
+      rip_2ch=1
+      rip_mch=1
+      ;;
+    only)
+      rip_mch=1
+      ;;
+    no)
+      rip_2ch=1
+      ;;
+    "")
+      if [ -t 0 ]; then
+        mch_label="${mch_config}"
+        if [ -z "${mch_label}" ] || [ "${mch_label}" = "Unknown" ]; then
+          mch_label="Multi-Channel"
+        fi
+        echo "Multi-channel layer detected (${mch_label})."
+        read -r -p "Rip multi-channel layer? [y]es (both), [m]ulti-channel only, [N]o (2-channel only): " -n 1
+        echo
+        case "${REPLY}" in
+          [Yy])
+            rip_2ch=1
+            rip_mch=1
+            ;;
+          [Mm])
+            rip_mch=1
+            ;;
+          *)
+            rip_2ch=1
+            ;;
+        esac
+      else
+        rip_2ch=1
+      fi
+      ;;
+  esac
+elif [ "${has_mch}" -eq 1 ]; then
+  if [ "${mch_mode}" = "no" ]; then
+    echo "Error: Disc only has a multi-channel layer (no 2-channel layer found)." >&2
+    exit 4
+  fi
+  echo "Disc contains only a multi-channel layer."
+  rip_mch=1
+else
+  if [ "${mch_mode}" = "only" ]; then
+    echo "Error: Disc does not have a multi-channel layer." >&2
+    exit 4
+  elif [ "${mch_mode}" = "both" ]; then
+    echo "Note: Disc does not have a multi-channel layer; ripping 2-channel only."
+  fi
+  rip_2ch=1
+fi
+
+rip_layer() {
+  local layer_flag="$1"
+  local layer_label="$2"
+  local layer_output="$3"
+
+  mkdir -pv "${layer_output}"
+
+  echo "----------------------------------------"
+  echo "Ripping ${Title} (${layer_label}) on $(date)"
+  # shellcheck disable=SC2086
+  sacd_extract --input "${sacd_server}:2002" "${layer_flag}" ${base_rip_flags} --output-dir "${layer_output}"
+
+  local tmpdir
+  tmpdir="$(find "${layer_output}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  if [ -n "${tmpdir}" ] && [ -n "$(ls -A "${tmpdir}")" ]; then
+    echo "----------------------------------------"
+    echo "Rip of ${layer_label} complete on $(date)"
+    mv "${tmpdir}"/* "${layer_output}/" && rmdir "${tmpdir}"
+  else
+    [ -n "${tmpdir}" ] && rmdir "${tmpdir}" 2>/dev/null || true
+    echo "Rip of ${layer_label} failed. See output above." >&2
+    exit 5
+  fi
+}
+
 output_root="${HOME}/sacd"
 select_usb_output
 if [ -n "${usb_mount}" ]; then
   output_root="${usb_mount}/sacd"
 fi
 
-output="${output_root}/${Artist}/${Title} (SACD)"
 umask 002
-mkdir -pv "${output}"
+ripped_dirs=()
+if [ "${rip_2ch}" -eq 1 ]; then
+  output_2ch="${output_root}/${Artist}/${Title} (SACD)"
+  rip_layer --2ch-tracks "2-channel" "${output_2ch}"
+  ripped_dirs+=("${output_2ch}")
+fi
+if [ "${rip_mch}" -eq 1 ]; then
+  output_mch="${output_root}/${Artist}/${Title} (SACD Multi-Channel)"
+  rip_layer --mch-tracks "multi-channel" "${output_mch}"
+  ripped_dirs+=("${output_mch}")
+fi
 
-echo "----------------------------------------"
-echo "Ripping ${Title} on $(date)"
-# shellcheck disable=SC2086
-sacd_extract --input "${sacd_server}:2002" ${rip_flags} --output-dir "${output}"
-
-# shellcheck disable=SC2010
-tmpdir="$(ls "${output}" | grep -v '\.dsf$')"
-if [ -n "${tmpdir}" ]; then
-  echo "----------------------------------------"
-  echo "Rip complete on $(date)"
-  mv "${output}"/"${tmpdir}"/*.dsf "${output}" && rmdir "${output}"/"${tmpdir}"
-  if [ -n "${usb_mount}" ] && [ -z "${usb_tmp_mount}" ]; then
-    sync
-    echo "Files written to ${output}. Remember to safely eject ${usb_part}."
-  fi
-  if [ -n "${rsync_target}" ]; then
-    rsync -avui --progress --stats --rsync-path=/usr/bin/rsync "${output_root}" "${rsync_target}"
-  fi
-else
-  2>&1 echo "Rip failed. See output above."
-  exit 5
+if [ -n "${usb_mount}" ] && [ -z "${usb_tmp_mount}" ]; then
+  sync
+  for dir in "${ripped_dirs[@]}"; do
+    echo "Files written to ${dir}."
+  done
+  echo "Remember to safely eject ${usb_part}."
+fi
+if [ -n "${rsync_target}" ]; then
+  rsync -avui --progress --stats --rsync-path=/usr/bin/rsync "${output_root}" "${rsync_target}"
 fi
