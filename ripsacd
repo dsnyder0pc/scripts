@@ -5,9 +5,10 @@
 #
 #  Simple script for ripping SACDs from a compatible Blu-ray player,
 #  optionally ripping the multi-channel layer (when present), writing the
-#  DSF files to a USB thumb drive, and/or uploading them to a NAS via rsync.
-#  Tested on Ubuntu, Raspberry Pi OS (ARM64), and Arch Linux, and should
-#  work on other Debian/Arch-based systems.
+#  DSF files to a USB thumb drive (or the Windows Music folder on WSL2),
+#  and/or uploading them to a NAS via rsync.
+#  Tested on Ubuntu, Raspberry Pi OS (ARM64), Arch Linux, and WSL2, and
+#  should work on other Debian/Arch-based systems.
 #
 #  Options (optional):
 #    -m, --mch, --multichannel  Rip both 2-channel and multi-channel layers.
@@ -25,6 +26,8 @@
 #                       detected if unset.
 #    SACD_RIP_FLAGS     Override default sacd_extract format flags
 #                       (default: "--output-dsf --dsf-nopad").
+#    SACD_OUTPUT_DIR    Override default output directory (default:
+#                       "<Windows Music>/sacd" on WSL2, otherwise "~/sacd").
 #
 #  Works with these players: https://tinyurl.com/Sony-SACD-Players
 #
@@ -160,7 +163,10 @@ clean_metadata() {
     val="${val%"${val##*[![:space:]]}"}"
   fi
   # Remove characters that are invalid or problematic in directory names
-  val="$(echo "$val" | tr -d '\\/;')"
+  # (including Windows/NTFS/FAT-restricted characters for WSL2 and USB drives)
+  val="$(printf '%s' "$val" | tr -d '\\/;:*?"<>|')"
+  # Trim trailing dots and whitespace (invalid on Windows/NTFS/FAT)
+  val="${val%"${val##*[^[:space:].]}"}"
   echo "$val"
 }
 
@@ -285,8 +291,8 @@ select_usb_output() {
 
     echo "Multiple USB drives found:"
     local opt
-    select opt in "${usb_labels[@]}" "Local (${HOME}/sacd)"; do
-      if [ "${opt}" = "Local (${HOME}/sacd)" ]; then
+    select opt in "${usb_labels[@]}" "Local (${output_root})"; do
+      if [ "${opt}" = "Local (${output_root})" ]; then
         break
       elif [ -n "${opt}" ] && [ "${REPLY}" -ge 1 ] && [ "${REPLY}" -le "${#usb_devices[@]}" ]; then
         usb_dev="${usb_devices[$((REPLY - 1))]}"
@@ -336,8 +342,8 @@ select_usb_output() {
   else
     echo "Multiple partitions found on ${usb_dev}:"
     local opt
-    select opt in "${part_labels[@]}" "Local (${HOME}/sacd)"; do
-      if [ "${opt}" = "Local (${HOME}/sacd)" ]; then
+    select opt in "${part_labels[@]}" "Local (${output_root})"; do
+      if [ "${opt}" = "Local (${output_root})" ]; then
         return 0
       elif [ -n "${opt}" ] && [ "${REPLY}" -ge 1 ] && [ "${REPLY}" -le "${#part_paths[@]}" ]; then
         part_idx=$((REPLY - 1))
@@ -472,7 +478,49 @@ rip_layer() {
   fi
 }
 
-output_root="${HOME}/sacd"
+detect_wsl2_music_dir() {
+  if [ -z "${WSL_INTEROP:-}" ] && ! grep -qi 'wsl2' /proc/sys/kernel/osrelease 2>/dev/null; then
+    return 1
+  fi
+  command -v wslpath >/dev/null 2>&1 || return 1
+
+  local ps_bin="" win_music="" win_profile="" linux_music=""
+  if command -v powershell.exe >/dev/null 2>&1; then
+    ps_bin="powershell.exe"
+  elif [ -x /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe ]; then
+    ps_bin="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+  fi
+
+  if [ -n "${ps_bin}" ]; then
+    win_music="$("${ps_bin}" -NoProfile -Command "[Environment]::GetFolderPath('MyMusic')" </dev/null 2>/dev/null | tr -d '\r')"
+  fi
+
+  if [ -n "${win_music}" ]; then
+    linux_music="$(wslpath -u "${win_music}" 2>/dev/null || true)"
+  elif command -v cmd.exe >/dev/null 2>&1; then
+    win_profile="$(cmd.exe /c "echo %USERPROFILE%" </dev/null 2>/dev/null | tr -d '\r')"
+    if [ -n "${win_profile}" ]; then
+      linux_music="$(wslpath -u "${win_profile}" 2>/dev/null || true)/Music"
+    fi
+  fi
+
+  if [ -n "${linux_music}" ] && [ -d "${linux_music}" ] && [ -w "${linux_music}" ]; then
+    printf '%s' "${linux_music}"
+    return 0
+  fi
+  return 1
+}
+
+wsl_music_dir=""
+if [ -n "${SACD_OUTPUT_DIR:-}" ]; then
+  output_root="${SACD_OUTPUT_DIR}"
+elif wsl_music_dir="$(detect_wsl2_music_dir)"; then
+  output_root="${wsl_music_dir}/sacd"
+  echo "WSL2 detected; writing DSF files to ${output_root}"
+else
+  output_root="${HOME}/sacd"
+fi
+
 select_usb_output
 if [ -n "${usb_mount}" ]; then
   output_root="${usb_mount}/sacd"
@@ -497,6 +545,10 @@ if [ -n "${usb_mount}" ] && [ -z "${usb_tmp_mount}" ]; then
     echo "Files written to ${dir}."
   done
   echo "Remember to safely eject ${usb_part}."
+elif [ -z "${usb_mount}" ] && [ -n "${wsl_music_dir}" ]; then
+  for dir in "${ripped_dirs[@]}"; do
+    echo "Files written to ${dir}."
+  done
 fi
 if [ -n "${rsync_target}" ]; then
   rsync -avui --progress --stats --rsync-path=/usr/bin/rsync "${output_root}" "${rsync_target}"
